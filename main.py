@@ -1,15 +1,14 @@
 import os
+import re
+import math
 import uuid
-import threading
+from collections import Counter
 from pathlib import Path
 
 from groq import Groq
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-
-import chromadb
-from sentence_transformers import SentenceTransformer
 from pypdf import PdfReader
 from docx import Document
 
@@ -21,42 +20,33 @@ from docx import Document
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 MODEL_NAME = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
-# Do not fail while importing the app if the key is missing.
-# This allows Render to start the web service and report the
-# configuration issue through the API when chat is requested.
+# Do not fail during import if GROQ_API_KEY is unset; surface a clear
+# error when /chat is called so the web service can still start.
 client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
 
 # ============================================================
-# 2. CHROMADB AND EMBEDDING MODEL
+# 2. LIGHTWEIGHT IN-MEMORY KNOWLEDGE STORE (NO TORCH / CHROMA)
 # ============================================================
 
-# This uses in-memory ChromaDB, matching the original notebook.
-# Uploaded documents are lost when the process restarts.
-chroma_client = chromadb.Client()
+# Stores dicts: {"id": str, "source": str, "text": str, "tokens": Counter}
+knowledge_chunks = []
+doc_freq = Counter()
 
-collection = chroma_client.get_or_create_collection(
-    name="sms_fraud_knowledge"
-)
-
-embedding_model = None
-embedding_model_lock = threading.Lock()
+TOKEN_PATTERN = re.compile(r"[a-z0-9_]+")
 
 
-def get_embedding_model():
-    """Load the embedding model only when it is first needed."""
-    global embedding_model
+def tokenize(text: str) -> Counter:
+    return Counter(TOKEN_PATTERN.findall(text.lower()))
 
-    if embedding_model is None:
-        with embedding_model_lock:
-            if embedding_model is None:
-                print("Loading SentenceTransformer model...")
-                embedding_model = SentenceTransformer(
-                    "all-MiniLM-L6-v2"
-                )
-                print("Embedding model loaded successfully.")
 
-    return embedding_model
+def rebuild_doc_freq() -> None:
+    global doc_freq
+    df = Counter()
+    for item in knowledge_chunks:
+        for term in item["tokens"]:
+            df[term] += 1
+    doc_freq = df
 
 
 # ============================================================
@@ -65,7 +55,7 @@ def get_embedding_model():
 
 app = FastAPI(
     title="SMS Fraud Intelligence Assistant",
-    description="RAG-based chatbot for understanding SMS fraud",
+    description="Lightweight RAG-based chatbot for understanding SMS fraud",
     version="1.0"
 )
 
@@ -76,141 +66,134 @@ chat_histories = {}
 # 4. TEXT EXTRACTION
 # ============================================================
 
-def extract_text(file_path, extension):
-    extension = extension.lower()
+def extract_text(file_path: str, extension: str) -> str:
+    ext = extension.lower()
 
-    if extension == ".txt":
-        with open(
-            file_path,
-            "r",
-            encoding="utf-8",
-            errors="ignore"
-        ) as file:
+    if ext == ".txt":
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as file:
             return file.read()
 
-    elif extension == ".pdf":
+    if ext == ".pdf":
         reader = PdfReader(file_path)
-        text = ""
+        pages_text = [page.extract_text() or "" for page in reader.pages]
+        return "\n".join(pages_text)
 
-        for page in reader.pages:
-            text += page.extract_text() or ""
-
-        return text
-
-    elif extension == ".docx":
+    if ext == ".docx":
         document = Document(file_path)
+        return "\n".join(paragraph.text for paragraph in document.paragraphs)
 
-        return "\n".join(
-            paragraph.text
-            for paragraph in document.paragraphs
-        )
-
-    else:
-        raise ValueError("Unsupported file type.")
+    raise ValueError("Unsupported file type.")
 
 
 # ============================================================
 # 5. TEXT CHUNKING
 # ============================================================
 
-def chunk_text(text, chunk_size=700, overlap=100):
-    text = text.strip()
-
-    if not text:
+def chunk_text(text: str, chunk_size: int = 700, overlap: int = 100) -> list[str]:
+    cleaned = text.strip()
+    if not cleaned:
         return []
+
+    safe_overlap = max(0, min(overlap, chunk_size - 1))
+    step = chunk_size - safe_overlap
 
     chunks = []
     start = 0
-    step = chunk_size - overlap
-
-    while start < len(text):
+    while start < len(cleaned):
         end = start + chunk_size
-        chunk = text[start:end].strip()
-
+        chunk = cleaned[start:end].strip()
         if chunk:
             chunks.append(chunk)
-
         start += step
 
     return chunks
 
 
 # ============================================================
-# 6. ADD DOCUMENTS TO CHROMADB
+# 6. ADD DOCUMENTS TO IN-MEMORY STORE
 # ============================================================
 
-def add_document_to_database(text, filename):
+def add_document_to_database(text: str, filename: str) -> int:
     chunks = chunk_text(text)
-
     if not chunks:
         return 0
 
-    model = get_embedding_model()
+    for chunk in chunks:
+        knowledge_chunks.append({
+            "id": str(uuid.uuid4()),
+            "source": filename,
+            "text": chunk,
+            "tokens": tokenize(chunk)
+        })
 
-    embeddings = model.encode(
-        chunks,
-        normalize_embeddings=True
-    ).tolist()
-
-    ids = [str(uuid.uuid4()) for _ in chunks]
-
-    metadatas = [
-        {"source": filename}
-        for _ in chunks
-    ]
-
-    collection.add(
-        documents=chunks,
-        embeddings=embeddings,
-        ids=ids,
-        metadatas=metadatas
-    )
-
+    rebuild_doc_freq()
     return len(chunks)
 
 
 # ============================================================
-# 7. RETRIEVE RELEVANT KNOWLEDGE
+# 7. RETRIEVE RELEVANT KNOWLEDGE (TF-IDF COSINE SIMILARITY)
 # ============================================================
 
-def retrieve_context(question, top_k=3):
-    total_chunks = collection.count()
-
+def retrieve_context(question: str, top_k: int = 3) -> str:
+    total_chunks = len(knowledge_chunks)
     if total_chunks == 0:
         return ""
 
-    model = get_embedding_model()
+    query_tokens = tokenize(question)
+    if not query_tokens:
+        return "\n\n".join(item["text"] for item in knowledge_chunks[:top_k])
 
-    query_embedding = model.encode(
-        question,
-        normalize_embeddings=True
-    ).tolist()
+    # Compute IDF weights across chunks
+    idf = {
+        term: math.log((1 + total_chunks) / (1 + df)) + 1.0
+        for term, df in doc_freq.items()
+    }
 
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=min(top_k, total_chunks)
-    )
+    query_weights = {
+        term: count * idf.get(term, 1.0)
+        for term, count in query_tokens.items()
+    }
+    query_norm = math.sqrt(sum(w * w for w in query_weights.values()))
+    if query_norm == 0:
+        return ""
 
-    documents = results.get("documents", [[]])[0]
+    scored = []
+    for item in knowledge_chunks:
+        chunk_tokens = item["tokens"]
+        dot_product = 0.0
+        chunk_norm_sq = 0.0
 
-    return "\n\n".join(documents)
+        for term, count in chunk_tokens.items():
+            weight = count * idf.get(term, 1.0)
+            chunk_norm_sq += weight * weight
+            if term in query_weights:
+                dot_product += weight * query_weights[term]
+
+        chunk_norm = math.sqrt(chunk_norm_sq)
+        score = (dot_product / (query_norm * chunk_norm)) if chunk_norm > 0 else 0.0
+        scored.append((score, item["text"]))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    top_chunks = [text for score, text in scored[:top_k] if score > 0]
+
+    # Fallback to first few chunks if no exact token overlap matched
+    if not top_chunks:
+        top_chunks = [item["text"] for item in knowledge_chunks[: min(top_k, total_chunks)]]
+
+    return "\n\n".join(top_chunks)
 
 
 # ============================================================
 # 8. GROQ RESPONSE GENERATION
 # ============================================================
 
-def generate_answer(question, session_id):
+def generate_answer(question: str, session_id: str) -> str:
     if not GROQ_API_KEY or client is None:
         raise RuntimeError(
             "GROQ_API_KEY is missing. Add it in Render Environment Variables."
         )
 
-    if session_id not in chat_histories:
-        chat_histories[session_id] = []
-
-    history = chat_histories[session_id]
-
+    history = chat_histories.setdefault(session_id, [])
     context = retrieve_context(question)
 
     if not context.strip():
@@ -242,19 +225,9 @@ DOCUMENT CONTENT RETRIEVED FROM THE KNOWLEDGE BASE:
 Use this document content to answer the user's question.
 """
 
-    messages = [
-        {
-            "role": "system",
-            "content": system_prompt
-        }
-    ]
-
+    messages = [{"role": "system", "content": system_prompt}]
     messages.extend(history[-6:])
-
-    messages.append({
-        "role": "user",
-        "content": question
-    })
+    messages.append({"role": "user", "content": question})
 
     completion = client.chat.completions.create(
         model=MODEL_NAME,
@@ -265,15 +238,8 @@ Use this document content to answer the user's question.
 
     answer = completion.choices[0].message.content or ""
 
-    history.append({
-        "role": "user",
-        "content": question
-    })
-
-    history.append({
-        "role": "assistant",
-        "content": answer
-    })
+    history.append({"role": "user", "content": question})
+    history.append({"role": "assistant", "content": answer})
 
     return answer
 
@@ -304,7 +270,8 @@ async def home():
 async def health_check():
     return {
         "status": "ok",
-        "message": "SMS Fraud Intelligence Assistant is running."
+        "message": "SMS Fraud Intelligence Assistant is running.",
+        "total_chunks": len(knowledge_chunks)
     }
 
 
@@ -338,10 +305,7 @@ async def upload_document(file: UploadFile = File(...)):
 
         temporary_path.write_bytes(content)
 
-        extracted_text = extract_text(
-            str(temporary_path),
-            extension
-        )
+        extracted_text = extract_text(str(temporary_path), extension)
 
         if not extracted_text.strip():
             raise HTTPException(
@@ -349,16 +313,13 @@ async def upload_document(file: UploadFile = File(...)):
                 detail="No readable text found in the uploaded file."
             )
 
-        chunks_added = add_document_to_database(
-            extracted_text,
-            filename
-        )
+        chunks_added = add_document_to_database(extracted_text, filename)
 
         return {
             "message": "Document uploaded successfully!",
             "filename": filename,
             "chunks_added": chunks_added,
-            "database_total_chunks": collection.count()
+            "database_total_chunks": len(knowledge_chunks)
         }
 
     except HTTPException:
@@ -366,16 +327,11 @@ async def upload_document(file: UploadFile = File(...)):
 
     except Exception as error:
         print(f"Document upload error: {error}")
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(error)
-        )
+        raise HTTPException(status_code=500, detail=str(error))
 
     finally:
         if temporary_path.exists():
             temporary_path.unlink()
-
         await file.close()
 
 
@@ -389,23 +345,13 @@ async def chat(request: ChatRequest):
     message = request.message.strip()
 
     if not session_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Session ID cannot be empty."
-        )
+        raise HTTPException(status_code=400, detail="Session ID cannot be empty.")
 
     if not message:
-        raise HTTPException(
-            status_code=400,
-            detail="Message cannot be empty."
-        )
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     try:
-        answer = generate_answer(
-            message,
-            session_id
-        )
-
+        answer = generate_answer(message, session_id)
         return {
             "session_id": session_id,
             "question": message,
@@ -414,11 +360,7 @@ async def chat(request: ChatRequest):
 
     except Exception as error:
         print(f"Chat error: {error}")
-
-        raise HTTPException(
-            status_code=500,
-            detail=str(error)
-        )
+        raise HTTPException(status_code=500, detail=str(error))
 
 
 # ============================================================
@@ -428,7 +370,6 @@ async def chat(request: ChatRequest):
 @app.post("/reset")
 async def reset_chat(session_id: str = Form(...)):
     chat_histories[session_id] = []
-
     return {
         "message": "Chat history reset successfully.",
         "session_id": session_id
@@ -442,7 +383,6 @@ async def reset_chat(session_id: str = Form(...)):
 @app.get("/history/{session_id}")
 async def get_history(session_id: str):
     history = chat_histories.get(session_id, [])
-
     return {
         "session_id": session_id,
         "history": history
@@ -642,7 +582,7 @@ onkeydown="if(event.key==='Enter') sendMessage()"
 </div>
 
 <div class="footer">
-AI Engineering Project | RAG | Groq | ChromaDB | FastAPI
+AI Engineering Project | RAG | Groq | FastAPI
 </div>
 
 </div>
@@ -799,12 +739,3 @@ async function resetChat() {
 </body>
 </html>
 """
-
-
-# ============================================================
-# 17. SERVER STARTUP
-# ============================================================
-
-# Do not call uvicorn.run() here.
-# Render starts the application using:
-# uvicorn main:app --host 0.0.0.0 --port $PORT
